@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>TeamZeiger</title>
+<style>
+  :root { color-scheme: light dark; --c: #0B7BD8; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; font: 16px/1.5 system-ui, sans-serif; display: flex; flex-direction: column; }
+  [hidden] { display: none !important; }
+  form { margin: auto; width: min(340px, 90vw); display: grid; gap: 14px; }
+  h1 { font-size: 24px; margin: 0; }
+  label { display: grid; gap: 4px; font-weight: 600; }
+  input, button { font: inherit; padding: 11px 12px; border-radius: 8px; border: 1px solid #8888; }
+  button { background: #0B63B0; color: #fff; border: 0; font-weight: 600; cursor: pointer; }
+  #error { color: #d33; margin: 0; min-height: 1.5em; }
+  #pad { flex: 1; display: grid; place-content: center; text-align: center; padding: 24px; gap: 6px;
+         border: 6px solid var(--c); cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
+  #pad p { margin: 0; max-width: 46ch; }
+  #who { font-size: 26px; font-weight: 700; }
+  #warn { font-weight: 600; }
+</style>
+</head>
+<body>
+<form id="login">
+  <h1>TeamZeiger</h1>
+  <label>Name des Geräts <input id="name" maxlength="24" required autocomplete="off" placeholder="z. B. Büro PC"></label>
+  <label>Zugangscode <input id="code" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+  <button>Verbinden</button>
+  <p id="error" role="alert"></p>
+</form>
+<div id="pad" hidden>
+  <p id="who"></p>
+  <p id="state"></p>
+  <p id="warn" role="status"></p>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const pad = $('pad');
+let ws, joined = false, wanted = false, dx = 0, dy = 0, sx = 0, sy = 0;
+const held = new Set();
+const touchOnly = matchMedia('(pointer: coarse)').matches;
+
+try { $('name').value = localStorage.tzName || ''; $('code').value = sessionStorage.tzCode || ''; } catch {}
+
+const send = o => { if (joined && ws.readyState === 1) ws.send(JSON.stringify(o)); };
+function flush() {
+  if (dx || dy) { send({ t: 'm', x: dx, y: dy }); dx = dy = 0; }
+  if (sx || sy) { send({ t: 's', x: sx, y: sy }); sx = sy = 0; }
+}
+const down = b => { flush(); held.add(b); send({ t: 'd', b }); };
+const up = b => { flush(); if (held.delete(b)) send({ t: 'u', b }); };
+const releaseAll = () => [...held].forEach(up);
+setInterval(flush, 10);
+setInterval(() => send({ t: 'p' }), 2000);
+
+function showState() {
+  $('state').textContent = !joined ? 'Verbindung wird wiederhergestellt …'
+    : touchOnly ? 'Wischen bewegt, Tippen klickt, zwei Finger scrollen.'
+    : document.pointerLockElement ? 'Du steuerst deinen Zeiger. Mit Esc bekommst du deine Maus zurück.'
+    : 'Hier klicken, um deinen Zeiger zu steuern. Lass Moonlight daneben im Fenster offen.';
+}
+
+function connect() {
+  let refused = false;
+  ws = new WebSocket(`ws://${location.hostname}:${Number(location.port) + 1}`);
+  ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', name: $('name').value, code: $('code').value.trim() }));
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.t === 'error') { refused = true; wanted = false; $('error').textContent = m.text; }
+    if (m.t === 'expired') {
+      $('warn').textContent = 'Klick nicht ausgeführt: Jemand anderes hat gerade gezogen.';
+      setTimeout(() => $('warn').textContent = '', 2500);
+    }
+    if (m.t === 'welcome') {
+      joined = true;
+      try { localStorage.tzName = $('name').value; sessionStorage.tzCode = $('code').value; } catch {}
+      document.documentElement.style.setProperty('--c', m.color);
+      $('who').textContent = m.name;
+      $('warn').textContent = m.clicks ? '' : 'Klicks sind auf dem Mac noch nicht freigegeben.';
+      $('login').hidden = true; pad.hidden = false; showState();
+    }
+  };
+  ws.onclose = () => {
+    joined = false; held.clear(); showState();
+    if (wanted) setTimeout(connect, 1500);
+    else { pad.hidden = true; $('login').hidden = false; if (!refused) $('error').textContent = 'Keine Verbindung zum Mac.'; }
+  };
+}
+$('login').onsubmit = e => { e.preventDefault(); $('error').textContent = ''; wanted = true; connect(); };
+
+// Maus: Browser fängt sie ein und schickt nur Bewegungen
+const locked = () => document.pointerLockElement === pad;
+pad.addEventListener('click', async () => {
+  if (touchOnly || locked()) return;
+  try { await pad.requestPointerLock(); }
+  catch { $('state').textContent = 'Der Browser hat die Maus nicht freigegeben. Bitte kurz warten und noch einmal klicken.'; }
+});
+document.addEventListener('pointerlockchange', () => { if (!locked()) releaseAll(); showState(); });
+document.addEventListener('mousemove', e => { if (locked()) { dx += e.movementX; dy += e.movementY; } });
+document.addEventListener('mousedown', e => { if (locked() && e.button !== 1) { e.preventDefault(); down(e.button); } });
+document.addEventListener('mouseup', e => { if (locked() && e.button !== 1) up(e.button); });
+document.addEventListener('contextmenu', e => { if (!pad.hidden) e.preventDefault(); });
+document.addEventListener('wheel', e => {
+  if (!locked()) return;
+  e.preventDefault();
+  const f = e.deltaMode === 1 ? 16 : 1;
+  sx += e.deltaX * f; sy += e.deltaY * f;
+}, { passive: false });
+addEventListener('blur', releaseAll);
+
+// Touch: wischen, tippen, mit zwei Fingern scrollen
+let last = null, moved = 0, fingers = 0, began = 0;
+const mid = t => ({ x: [...t].reduce((a, p) => a + p.clientX, 0) / t.length, y: [...t].reduce((a, p) => a + p.clientY, 0) / t.length });
+pad.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (!last) { moved = 0; fingers = 0; began = Date.now(); }
+  fingers = Math.max(fingers, e.touches.length); last = mid(e.touches);
+}, { passive: false });
+pad.addEventListener('touchmove', e => {
+  e.preventDefault();
+  const p = mid(e.touches), x = p.x - last.x, y = p.y - last.y;
+  last = p; moved += Math.abs(x) + Math.abs(y);
+  if (e.touches.length > 1) { sx -= x; sy -= y; } else { dx += x * 1.6; dy += y * 1.6; }
+}, { passive: false });
+pad.addEventListener('touchend', e => {
+  e.preventDefault();
+  if (e.touches.length) { last = mid(e.touches); return; }
+  last = null;
+  if (moved < 8 && Date.now() - began < 400) { const b = fingers > 1 ? 2 : 0; down(b); up(b); }
+}, { passive: false });
+pad.addEventListener('touchcancel', () => { last = null; });
+</script>
+</body>
+</html>

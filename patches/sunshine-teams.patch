@@ -1,0 +1,696 @@
+diff --git a/src/input.cpp b/src/input.cpp
+index 860ad57..09ad92c 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -35,6 +35,7 @@ extern "C" {
+ #include "logging.h"
+ #include "platform/common.h"
+ #include "platform/virtualhid_input.h"
++#include "team_pointer.h"
+ #include "thread_pool.h"
+ #include "utility.h"
+ 
+@@ -337,6 +338,8 @@ namespace input {
+ 
+     int32_t accumulated_vscroll_delta {};  ///< Accumulated vscroll delta.
+     int32_t accumulated_hscroll_delta {};  ///< Accumulated hscroll delta.
++
++    team::pointer_t team_pointer;  ///< Separate pointer used while several clients are connected.
+   };
+ 
+   /**
+@@ -812,6 +815,9 @@ namespace input {
+ 
+     input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
+     refresh_touch_port(input);
++    if (team::move(input->team_pointer, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY))) {
++      return;
++    }
+     if (input->touch_port) {
+       platf::move_mouse(
+         platf_input,
+@@ -946,6 +952,11 @@ namespace input {
+     auto &touch_port = input->touch_port;
+ 
+     const auto [x_out, y_out] = rotate_to_output({tpcoords->first - touch_port.offset_x, tpcoords->second - touch_port.offset_y}, touch_port);
++    const auto output_width = touch_port.logical_width ? touch_port.logical_width : touch_port.width;
++    const auto output_height = touch_port.logical_height ? touch_port.logical_height : touch_port.height;
++    if (team::move_to(input->team_pointer, x_out / output_width, y_out / output_height)) {
++      return;
++    }
+     platf::abs_mouse(platf_input, platform_touch_port(touch_port), x_out + touch_port.offset_x, y_out + touch_port.offset_y);
+   }
+ 
+@@ -962,6 +973,9 @@ namespace input {
+ 
+     auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
+     auto button = util::endian::big(packet->button);
++    if (team::button(input->team_pointer, button, release)) {
++      return;
++    }
+     if (button > 0 && button < mouse_press.size()) {
+       if (mouse_press[button] != release) {
+         // button state is already what we want
+@@ -1336,6 +1350,9 @@ namespace input {
+       return;
+     }
+ 
++    if (team::scroll(input->team_pointer, 0, util::endian::big(packet->scrollAmt1))) {
++      return;
++    }
+     if (config::input.high_resolution_scrolling) {
+       platf::scroll(platf_input, util::endian::big(packet->scrollAmt1));
+     } else {
+@@ -1359,6 +1376,9 @@ namespace input {
+       return;
+     }
+ 
++    if (team::scroll(input->team_pointer, util::endian::big(packet->scrollAmount), 0)) {
++      return;
++    }
+     if (config::input.high_resolution_scrolling) {
+       platf::hscroll(platf_input, util::endian::big(packet->scrollAmount));
+     } else {
+@@ -2413,6 +2433,36 @@ namespace input {
+     task_pool.push(reset_input_state, input);
+   }
+ 
++  /**
++   * @brief Repeat the connected client list for the helper while any client is connected.
++   */
++  void schedule_team_announce() {
++    static bool scheduled = false;
++    if (scheduled || team::clients.empty()) {
++      return;
++    }
++    scheduled = true;
++    task_pool.pushDelayed([]() {
++      scheduled = false;
++      team::announce();
++      schedule_team_announce();
++    },
++                          2s);
++  }
++
++  void team_join(const std::shared_ptr<input_t> &input, std::string name) {
++    dispatch_input_task([input, name = std::move(name)]() {
++      team::join(input->team_pointer, name);
++      schedule_team_announce();
++    });
++  }
++
++  void team_leave(const std::shared_ptr<input_t> &input) {
++    dispatch_input_task([input]() {
++      team::leave(input->team_pointer);
++    });
++  }
++
+   void terminate_gamepads() {
+     retained_input_map_t inputs;
+     {
+diff --git a/src/input.h b/src/input.h
+index 3aaa15d..b0224f7 100644
+--- a/src/input.h
++++ b/src/input.h
+@@ -33,6 +33,21 @@ namespace input {
+    */
+   void reset(std::shared_ptr<input_t> &input);
+ 
++  /**
++   * @brief Register a started stream for separate team pointers.
++   *
++   * @param input Stream input state.
++   * @param name Paired device name shown next to the pointer.
++   */
++  void team_join(const std::shared_ptr<input_t> &input, std::string name);
++
++  /**
++   * @brief Unregister a stopped stream from separate team pointers.
++   *
++   * @param input Stream input state.
++   */
++  void team_leave(const std::shared_ptr<input_t> &input);
++
+   /**
+    * @brief Destroy every retained virtual gamepad session.
+    *
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 45730c5..c688b63 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -1334,6 +1334,20 @@ namespace nvhttp {
+     return named_cert_nodes;
+   }
+ 
++  std::string client_name(const std::string_view cert) {
++    const auto certificate = crypto::x509(cert);
++    if (!certificate) {
++      return {};
++    }
++    std::lock_guard lock {client_auth_mutex()};
++    for (const auto &named_cert : client_root.named_devices) {
++      if (const auto stored = crypto::x509(named_cert.cert); stored && X509_cmp(stored.get(), certificate.get()) == 0) {
++        return named_cert.name;
++      }
++    }
++    return {};
++  }
++
+   /**
+    * @brief Build the GameStream application list response.
+    *
+diff --git a/src/nvhttp.h b/src/nvhttp.h
+index a7c0fc9..8d404d7 100644
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -372,6 +372,14 @@ namespace nvhttp {
+    */
+   nlohmann::json get_all_clients();
+ 
++  /**
++   * @brief Look up the display name of a paired client.
++   *
++   * @param cert PEM certificate of the client.
++   * @return Paired name, or an empty string when unknown.
++   */
++  std::string client_name(std::string_view cert);
++
+   /**
+    * @brief Remove all paired clients.
+    * @examples
+diff --git a/src/platform/macos/display.mm b/src/platform/macos/display.mm
+index 977ef86..ad6b7e7 100644
+--- a/src/platform/macos/display.mm
++++ b/src/platform/macos/display.mm
+@@ -398,7 +398,9 @@ int dummy_img(img_t *img) override {
+         },
+         [capture](int pixel_format) {
+           capture.pixelFormat = pixel_format;
+-        }
++        },
++        width,
++        height
+       );
+     }
+   };
+@@ -472,7 +474,9 @@ capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const
+         },
+         [capture](int pixel_format) {
+           capture.pixelFormat = pixel_format;
+-        }
++        },
++        width,
++        height
+       );
+     }
+ 
+diff --git a/src/platform/macos/vt_encoder.h b/src/platform/macos/vt_encoder.h
+index 4b74c99..81cf02b 100644
+--- a/src/platform/macos/vt_encoder.h
++++ b/src/platform/macos/vt_encoder.h
+@@ -84,7 +84,9 @@ namespace platf::vt {
+    * @param pix_fmt Sunshine pixel format to capture and encode.
+    * @param resolution_fn Callback that resizes the capture output.
+    * @param pixel_format_fn Callback that selects the capture pixel format; invoked before capture starts.
++   * @param display_width Native display width, or 0 when unknown.
++   * @param display_height Native display height, or 0 when unknown.
+    * @return Constructed encode device object, or null on failure.
+    */
+-  std::unique_ptr<vt_encode_device_t> make_encode_device(pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn);
++  std::unique_ptr<vt_encode_device_t> make_encode_device(pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn, int display_width = 0, int display_height = 0);
+ }  // namespace platf::vt
+diff --git a/src/platform/macos/vt_encoder.mm b/src/platform/macos/vt_encoder.mm
+index 6da3b81..22e473a 100644
+--- a/src/platform/macos/vt_encoder.mm
++++ b/src/platform/macos/vt_encoder.mm
+@@ -23,6 +23,7 @@
+ #include "src/logging.h"
+ #include "src/platform/macos/av_img_t.h"
+ #include "src/platform/macos/vt_encoder.h"
++#include "src/platform/macos/vt_scale.h"
+ #include "src/utility.h"
+ #include "src/video.h"
+ 
+@@ -134,10 +135,23 @@ bool init(CMVideoCodecType codec, const video::config_t &config, const video::su
+         return {};
+       }
+ 
++      CVPixelBufferRef scaled = nullptr;
++      auto release_scaled = util::fail_guard([&scaled]() {
++        CVPixelBufferRelease(scaled);
++      });
+       if (CVPixelBufferGetWidth(pixel_buffer) != (size_t) width || CVPixelBufferGetHeight(pixel_buffer) != (size_t) height) {
+-        BOOST_LOG(error) << "VideoToolbox captured frame is "sv << CVPixelBufferGetWidth(pixel_buffer) << 'x' << CVPixelBufferGetHeight(pixel_buffer)
+-                         << " but the session expects "sv << width << 'x' << height;
+-        return {};
++        // The shared capture is sized for another client
++        if (!scaling_logged) {
++          scaling_logged = true;
++          BOOST_LOG(info) << "Scaling shared capture "sv << CVPixelBufferGetWidth(pixel_buffer) << 'x' << CVPixelBufferGetHeight(pixel_buffer)
++                          << " to "sv << width << 'x' << height << " for this client"sv;
++        }
++        scaled = scaler.scale(pixel_buffer, width, height, display_width, display_height);
++        if (!scaled) {
++          BOOST_LOG(error) << "VideoToolbox could not scale the captured frame"sv;
++          return {};
++        }
++        pixel_buffer = scaled;
+       }
+ 
+       {
+@@ -191,6 +205,9 @@ bool init(CMVideoCodecType codec, const video::config_t &config, const video::su
+       return result;
+     }
+ 
++    int display_width = 0;  ///< Native display width, used to locate content in shared frames.
++    int display_height = 0;  ///< Native display height, used to locate content in shared frames.
++
+   private:
+     static void output_callback(void *refcon, void *, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample_buffer) {
+       auto self = static_cast<vt_compression_session_t *>(refcon);
+@@ -331,6 +348,8 @@ void apply_colorspace(const video::sunshine_colorspace_t &colorspace) {
+     int width = 0;
+     int height = 0;
+     int framerate = 60;
++    platf::vt::frame_scaler_t scaler;
++    bool scaling_logged = false;
+ 
+     std::mutex mutex;
+     std::condition_variable cv;
+@@ -377,6 +396,8 @@ bool init_encoder(const video::config_t &client_config, const video::sunshine_co
+       resolution_fn(client_config.width, client_config.height);
+ 
+       session = std::make_unique<vt_compression_session_t>();
++      session->display_width = display_width;
++      session->display_height = display_height;
+       const CMVideoCodecType codec = client_config.videoFormat == 1 ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+       if (!session->init(codec, client_config, colorspace)) {
+         session.reset();
+@@ -407,6 +428,9 @@ int convert(platf::img_t &img) override {
+       return session->encode(pixel_buffer->buf, frame_index, force_idr);
+     }
+ 
++    int display_width = 0;  ///< Native display width.
++    int display_height = 0;  ///< Native display height.
++
+   private:
+     platf::vt::resolution_fn_t resolution_fn;
+     std::unique_ptr<vt_compression_session_t> session;
+@@ -549,13 +573,15 @@ int expected_frame_rate(CMVideoCodecType codec, int width, int height, int frame
+     return std::min(framerate, level_limit);
+   }
+ 
+-  std::unique_ptr<vt_encode_device_t> make_encode_device(pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn) {
++  std::unique_ptr<vt_encode_device_t> make_encode_device(pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn, int display_width, int display_height) {
+     if (pix_fmt != pix_fmt_e::nv12 && pix_fmt != pix_fmt_e::p010) {
+       BOOST_LOG(error) << "Unsupported pixel format for the VideoToolbox encoder"sv;
+       return nullptr;
+     }
+ 
+     auto device = std::make_unique<::vt_encode_device>();
++    device->display_width = display_width;
++    device->display_height = display_height;
+     if (device->init(pix_fmt, std::move(resolution_fn), pixel_format_fn)) {
+       return nullptr;
+     }
+diff --git a/src/platform/macos/vt_scale.h b/src/platform/macos/vt_scale.h
+new file mode 100644
+index 0000000..c1c0b72
+--- /dev/null
++++ b/src/platform/macos/vt_scale.h
+@@ -0,0 +1,157 @@
++/**
++ * @file src/platform/macos/vt_scale.h
++ * @brief Fits a shared capture frame into the resolution of an individual client.
++ *
++ * All clients share one capture, sized for the first client. For the others, the display
++ * content is cropped out of that frame and letterboxed into their own frame size, matching
++ * the layout that absolute mouse coordinates assume.
++ */
++#pragma once
++
++// standard includes
++#include <algorithm>
++#include <cmath>
++
++// platform includes
++#include <CoreVideo/CoreVideo.h>
++#include <VideoToolbox/VideoToolbox.h>
++
++namespace platf::vt {
++  /**
++   * @brief Center a display of the given size inside a frame, preserving its aspect ratio.
++   */
++  inline CGRect fit_rect(double display_width, double display_height, double width, double height) {
++    if (display_width <= 0 || display_height <= 0) {
++      return CGRectMake(0, 0, width, height);
++    }
++    const auto scale = std::min(width / display_width, height / display_height);
++    // 4:2:0 content needs even bounds
++    const auto w = std::min(width, 2 * std::round(display_width * scale / 2));
++    const auto h = std::min(height, 2 * std::round(display_height * scale / 2));
++    return CGRectMake(2 * std::floor((width - w) / 4), 2 * std::floor((height - h) / 4), w, h);
++  }
++
++  /**
++   * @brief Reusable GPU scaler for one client.
++   */
++  class frame_scaler_t {
++  public:
++    frame_scaler_t() = default;
++    frame_scaler_t(const frame_scaler_t &) = delete;
++    frame_scaler_t &operator=(const frame_scaler_t &) = delete;
++
++    ~frame_scaler_t() {
++      if (transfer) {
++        VTPixelTransferSessionInvalidate(transfer);
++        CFRelease(transfer);
++      }
++      if (pool) {
++        CVPixelBufferPoolRelease(pool);
++      }
++    }
++
++    /**
++     * @brief Scale a captured frame.
++     *
++     * @param source Captured frame; it is shared with other clients and not modified.
++     * @param width Client frame width.
++     * @param height Client frame height.
++     * @param display_width Native display width, or 0 when unknown.
++     * @param display_height Native display height, or 0 when unknown.
++     * @return New frame owned by the caller, or null on failure.
++     */
++    CVPixelBufferRef scale(CVPixelBufferRef source, int width, int height, int display_width, int display_height) {
++      const auto surface = CVPixelBufferGetIOSurface(source);
++      if (!surface || !prepare(CVPixelBufferGetPixelFormatType(source), width, height)) {
++        return nullptr;
++      }
++
++      // Separate wrapper around the same memory, so the crop is invisible to other clients
++      CVPixelBufferRef input = nullptr;
++      if (CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, nullptr, &input) != kCVReturnSuccess) {
++        return nullptr;
++      }
++      CVPixelBufferRef output = nullptr;
++      if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &output) != kCVReturnSuccess) {
++        CVPixelBufferRelease(input);
++        return nullptr;
++      }
++
++      CVBufferRemoveAllAttachments(output);
++      const double source_width = CVPixelBufferGetWidth(source);
++      const double source_height = CVPixelBufferGetHeight(source);
++      set_aperture(input, fit_rect(display_width, display_height, source_width, source_height), source_width, source_height);
++      const auto status = VTPixelTransferSessionTransferImage(transfer, input, output);
++      CVPixelBufferRelease(input);
++      if (status != noErr) {
++        CVPixelBufferRelease(output);
++        return nullptr;
++      }
++      // The encoder must not signal a crop to the client
++      CVBufferRemoveAttachment(output, kCVImageBufferCleanApertureKey);
++      return output;
++    }
++
++  private:
++    bool prepare(OSType new_format, int new_width, int new_height) {
++      if (!transfer) {
++        if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &transfer) != noErr) {
++          transfer = nullptr;
++          return false;
++        }
++        if (VTSessionSetProperty(transfer, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Letterbox) != noErr) {
++          return false;
++        }
++        VTSessionSetProperty(transfer, kVTPixelTransferPropertyKey_RealTime, kCFBooleanTrue);
++      }
++      if (pool && format == new_format && width == new_width && height == new_height) {
++        return true;
++      }
++      if (pool) {
++        CVPixelBufferPoolRelease(pool);
++        pool = nullptr;
++      }
++      format = new_format;
++      width = new_width;
++      height = new_height;
++      const auto number = [](int value) {
++        return CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value);
++      };
++      const auto surface = CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++      const void *keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey};
++      const void *values[] = {number(static_cast<int>(format)), number(width), number(height), surface};
++      const auto attributes = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++      const auto result = CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr, attributes, &pool);
++      CFRelease(attributes);
++      for (const auto value : values) {
++        CFRelease(value);
++      }
++      if (result != kCVReturnSuccess) {
++        pool = nullptr;
++        return false;
++      }
++      return true;
++    }
++
++    static void set_aperture(CVPixelBufferRef buffer, CGRect rect, double width, double height) {
++      const double raw[] = {rect.size.width, rect.size.height, CGRectGetMidX(rect) - width / 2, CGRectGetMidY(rect) - height / 2};
++      const void *keys[] = {kCVImageBufferCleanApertureWidthKey, kCVImageBufferCleanApertureHeightKey, kCVImageBufferCleanApertureHorizontalOffsetKey, kCVImageBufferCleanApertureVerticalOffsetKey};
++      const void *values[4];
++      for (int i = 0; i < 4; ++i) {
++        values[i] = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &raw[i]);
++      }
++      const auto aperture = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++      CVBufferSetAttachment(buffer, kCVImageBufferCleanApertureKey, aperture, kCVAttachmentMode_ShouldNotPropagate);
++      CFRelease(aperture);
++      for (const auto value : values) {
++        CFRelease(value);
++      }
++    }
++
++    VTPixelTransferSessionRef transfer = nullptr;
++    CVPixelBufferPoolRef pool = nullptr;
++    OSType format = 0;
++    int width = 0;
++    int height = 0;
++  };
++}  // namespace platf::vt
+diff --git a/src/stream.cpp b/src/stream.cpp
+index a222b40..28e5429 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -27,6 +27,7 @@
+ #include "input.h"
+ #include "logging.h"
+ #include "network.h"
++#include "nvhttp.h"
+ #include "platform/common.h"
+ #include "process.h"
+ #include "stream.h"
+@@ -2314,6 +2315,7 @@ namespace stream {
+       session.controlEnd.view();
+       // Reset input on session stop to avoid stuck repeated keys
+       BOOST_LOG(debug) << "Resetting Input..."sv;
++      input::team_leave(session.input);
+       input::reset(session.input);
+ 
+       // If this is the last session, invoke the platform callbacks
+@@ -2373,6 +2375,8 @@ namespace stream {
+ 
+       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
+ 
++      input::team_join(session.input, nvhttp::client_name(session.client_cert));
++
+       // If this is the first session, invoke the platform callbacks
+       if (++running_sessions == 1) {
+         platf::streaming_will_start();
+diff --git a/src/team_pointer.h b/src/team_pointer.h
+new file mode 100644
+index 0000000..d09e8f4
+--- /dev/null
++++ b/src/team_pointer.h
+@@ -0,0 +1,161 @@
++/**
++ * @file src/team_pointer.h
++ * @brief Forwards mouse input per Moonlight client to the local TeamZeiger helper.
++ *
++ * With two or more connected clients, mouse input goes to TeamZeiger over a Unix datagram
++ * socket instead of the shared system cursor. If the helper is not running, or only one
++ * client is connected, callers fall back to normal handling.
++ *
++ * Messages: "J id name", "L id", "M id dx dy", "A id fx fy", "D id button", "U id button",
++ * "S id dx dy". All state is accessed from the single input task thread.
++ */
++#pragma once
++
++// standard includes
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++
++// platform includes
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace team {
++  /** @brief Per-client pointer state stored in the stream input context. */
++  struct pointer_t {
++    int id = 0;  ///< Identifier used in messages; 0 until the client joins.
++    std::uint32_t held = 0;  ///< Buttons whose press was delivered to TeamZeiger.
++  };
++
++  struct client_t {
++    std::string name;  ///< Paired device name.
++    int sessions = 0;  ///< Running streams using this client.
++  };
++
++  inline std::map<int, client_t> clients;  ///< Connected clients by identifier.
++  inline int next_id = 1;  ///< Next identifier to assign.
++
++  inline bool send(const std::string &message) {
++    static const int fd = [] {
++      const int s = ::socket(AF_UNIX, SOCK_DGRAM, 0);
++      if (s >= 0) {
++        ::fcntl(s, F_SETFL, O_NONBLOCK);
++        ::fcntl(s, F_SETFD, FD_CLOEXEC);
++      }
++      return s;
++    }();
++    static const sockaddr_un address = [] {
++      sockaddr_un a {};
++      a.sun_family = AF_UNIX;
++      const char *override_path = std::getenv("TEAMZEIGER_SOCKET");
++      const char *home = std::getenv("HOME");
++      const std::string path = override_path ? override_path : std::string {home ? home : ""} + "/.config/teamzeiger/input.sock";
++      if (path.size() < sizeof(a.sun_path)) {
++        std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
++      }
++      return a;
++    }();
++    if (fd < 0 || !address.sun_path[0]) {
++      return false;
++    }
++    // A full receive buffer is transient; a lost button release would be worse than a short wait.
++    for (int attempt = 0; attempt < 20; ++attempt) {
++      if (::sendto(fd, message.data(), message.size(), 0, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) >= 0) {
++        return true;
++      }
++      if (errno != ENOBUFS && errno != EAGAIN && errno != EINTR) {
++        return false;
++      }
++      ::usleep(500);
++    }
++    return false;
++  }
++
++  inline bool active() {
++    return clients.size() >= 2;
++  }
++
++  /** @brief Repeat the client list so a restarted helper recovers and stale pointers expire. */
++  inline void announce() {
++    if (active()) {
++      for (const auto &[id, client] : clients) {
++        send("J " + std::to_string(id) + " " + client.name);
++      }
++    }
++  }
++
++  inline void join(pointer_t &pointer, const std::string &name) {
++    if (!pointer.id) {
++      pointer.id = next_id++;
++    }
++    auto &client = clients[pointer.id];
++    client.name = name;
++    ++client.sessions;
++    announce();
++  }
++
++  inline void leave(pointer_t &pointer) {
++    const auto it = clients.find(pointer.id);
++    if (it == clients.end() || --it->second.sessions > 0) {
++      return;
++    }
++    clients.erase(it);
++    pointer.held = 0;
++    send("L " + std::to_string(pointer.id));
++    if (clients.size() == 1) {
++      // Back to one client: it uses the normal system cursor again.
++      send("L " + std::to_string(clients.begin()->first));
++    }
++  }
++
++  inline bool routed(const pointer_t &pointer) {
++    return pointer.id && active() && clients.contains(pointer.id);
++  }
++
++  inline bool move(const pointer_t &pointer, int dx, int dy) {
++    return routed(pointer) && send("M " + std::to_string(pointer.id) + " " + std::to_string(dx) + " " + std::to_string(dy));
++  }
++
++  /** @brief Move to a position given as a fraction of the streamed display. */
++  inline bool move_to(const pointer_t &pointer, float fx, float fy) {
++    if (!routed(pointer)) {
++      return false;
++    }
++    char buffer[96];
++    std::snprintf(buffer, sizeof(buffer), "A %d %.6f %.6f", pointer.id, std::clamp(fx, 0.0f, 1.0f), std::clamp(fy, 0.0f, 1.0f));
++    return send(buffer);
++  }
++
++  /** @brief Handle a button; a release always follows the route its press took. */
++  inline bool button(pointer_t &pointer, int number, bool release) {
++    if (number <= 0 || number >= 32) {
++      return false;
++    }
++    const std::uint32_t bit = 1u << number;
++    const std::string tail = std::to_string(pointer.id) + " " + std::to_string(number);
++    if (release) {
++      if (!(pointer.held & bit)) {
++        return false;
++      }
++      pointer.held &= ~bit;
++      send("U " + tail);
++      return true;
++    }
++    if (!routed(pointer) || !send("D " + tail)) {
++      return false;
++    }
++    pointer.held |= bit;
++    return true;
++  }
++
++  inline bool scroll(const pointer_t &pointer, int dx, int dy) {
++    return routed(pointer) && send("S " + std::to_string(pointer.id) + " " + std::to_string(dx) + " " + std::to_string(dy));
++  }
++}  // namespace team
+diff --git a/src_assets/macos/build/Info.plist.in b/src_assets/macos/build/Info.plist.in
+index f584158..2c1f8aa 100644
+--- a/src_assets/macos/build/Info.plist.in
++++ b/src_assets/macos/build/Info.plist.in
+@@ -3,13 +3,13 @@
+ <plist version="1.0">
+ <dict>
+   <key>CFBundleIdentifier</key>
+-  <string>@PROJECT_FQDN@</string>
++  <string>local.sunshine-teams.host</string>
+   <key>CFBundleName</key>
+-  <string>@CMAKE_PROJECT_NAME@</string>
++  <string>Sunshine Teams</string>
+   <key>CFBundleDisplayName</key>
+-  <string>@CMAKE_PROJECT_NAME@</string>
++  <string>Sunshine Teams</string>
+   <key>CFBundleExecutable</key>
+-  <string>@CMAKE_PROJECT_NAME@</string>
++  <string>sunshine-teams</string>
+   <key>CFBundlePackageType</key>
+   <string>APPL</string>
+   <key>CFBundleShortVersionString</key>
