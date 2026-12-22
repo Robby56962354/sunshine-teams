@@ -64,7 +64,8 @@ function showState() {
 
 function connect() {
   let refused = false;
-  ws = new WebSocket(`ws://${location.hostname}:${Number(location.port) + 1}`);
+  const host = location.hostname.includes(':') ? `[${location.hostname}]` : location.hostname;
+  ws = new WebSocket(`ws://${host}:${Number(location.port || 80) + 1}`);
   ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', name: $('name').value, code: $('code').value.trim() }));
   ws.onmessage = e => {
     const m = JSON.parse(e.data);

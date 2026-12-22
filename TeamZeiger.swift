@@ -7,6 +7,7 @@
 //
 // Optionen: --web           zusätzlich die Steuerseite für Browser anbieten (mit Zugangscode)
 //           --port N        Webseite auf N, WebSocket auf N+1 (Standard 47800)
+//           --host IP       Web-Modus nur an diese lokale Adresse binden
 //           --ohne-klicks   nur anzeigen und protokollieren, nichts anklicken
 //           --testbild PFAD Overlay jede Sekunde als PNG speichern
 
@@ -27,6 +28,13 @@ let dryRun = CommandLine.arguments.contains("--ohne-klicks")
 let httpPort = UInt16(option("--port") ?? "") ?? 47800
 guard httpPort > 0, httpPort < UInt16.max else { fatalError("Ungültiger Port") }
 let webMode = CommandLine.arguments.contains("--web")
+let bindHost: String? = {
+    guard CommandLine.arguments.contains("--host") else { return nil }
+    guard webMode, let raw = option("--host") else { fatalError("Bitte --web und --host <ip> angeben") }
+    let host = raw.lowercased()
+    guard isIPAddress(host), host != "0.0.0.0", host != "::" else { fatalError("Ungültige Adresse für --host") }
+    return host
+}()
 let snapshotPath = option("--testbild")
 let baseDir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
 
@@ -211,11 +219,19 @@ final class Hub {
         conn.stateUpdateHandler = { [weak self, weak c] state in
             guard let c else { return }
             switch state {
+            case .ready:
+                if !localBindOK(conn) { conn.cancel() }
             case .failed, .cancelled: self?.remove(c)
             default: break
             }
         }
         conn.start(queue: .main)
+        guard localBindOK(conn) else {
+            conn.stateUpdateHandler = nil
+            clients[ObjectIdentifier(conn)] = nil
+            conn.cancel()
+            return
+        }
         receive(c)
     }
 
@@ -466,8 +482,120 @@ final class Hub {
 
 // MARK: - Webseite
 
+func isIPAddress(_ s: String) -> Bool {
+    var v4 = in_addr(), v6 = in6_addr()
+    return s.withCString { inet_pton(AF_INET, $0, &v4) == 1 || inet_pton(AF_INET6, $0, &v6) == 1 }
+}
+
+func plainHost(_ raw: String) -> String {
+    var h = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if h.hasPrefix("["), let end = h.firstIndex(of: "]") {
+        h = String(h[h.index(after: h.startIndex)..<end])
+    }
+    if let pct = h.firstIndex(of: "%") { h = String(h[..<pct]) }
+    if h.hasPrefix("::ffff:") { h = String(h.dropFirst(7)) }
+    if h.hasSuffix(".") { h = String(h.dropLast()) }
+    return h
+}
+
+func hostAndPort(_ value: String) -> (String, UInt16?) {
+    let v = value.trimmingCharacters(in: .whitespaces)
+    if v.hasPrefix("[") {
+        guard let end = v.firstIndex(of: "]") else { return (plainHost(v), nil) }
+        let host = plainHost(String(v[...end]))
+        let rest = v[v.index(after: end)...]
+        if rest.first == ":", let p = UInt16(rest.dropFirst()) { return (host, p) }
+        return (host, nil)
+    }
+    if v.filter({ $0 == ":" }).count == 1, let colon = v.lastIndex(of: ":"),
+       let p = UInt16(v[v.index(after: colon)...]) {
+        return (plainHost(String(v[..<colon])), p)
+    }
+    return (plainHost(v), nil)
+}
+
+func allowedWebHosts() -> Set<String> {
+    let loopback: Set<String> = ["localhost", "127.0.0.1", "::1"]
+    if bindHost == "127.0.0.1" || bindHost == "::1" { return loopback }
+    var hosts: Set<String> = []
+    if let bindHost {
+        hosts.insert(bindHost)
+    } else {
+        hosts.formUnion(loopback)
+        for a in Host.current().addresses { hosts.insert(plainHost(a)) }
+    }
+    for n in [Host.current().name, Host.current().localizedName].compactMap({ $0 }) {
+        let h = plainHost(n)
+        hosts.insert(h)
+        if !h.hasSuffix(".local") { hosts.insert(h + ".local") }
+    }
+    return hosts
+}
+
+func originOK(_ origin: String?) -> Bool {
+    guard let origin, !origin.isEmpty else { return true }
+    guard origin.lowercased() != "null",
+          let parts = URLComponents(string: origin),
+          parts.scheme?.lowercased() == "http",
+          parts.user == nil, parts.password == nil,
+          parts.query == nil, parts.fragment == nil,
+          parts.path.isEmpty || parts.path == "/",
+          let host = parts.host.map(plainHost),
+          allowedWebHosts().contains(host)
+    else { return false }
+    return (parts.port ?? 80) == Int(httpPort)
+}
+
+func hostHeaderOK(_ value: String?, port: UInt16) -> Bool {
+    guard let value, !value.isEmpty else { return true }
+    let (host, given) = hostAndPort(value)
+    guard allowedWebHosts().contains(host) else { return false }
+    if let given { return given == port }
+    return port == 80
+}
+
+func requestAllowed(origin: String?, host: String?, port: UInt16) -> Bool {
+    if origin == nil && (host == nil || host?.isEmpty == true) { return true }
+    if host == nil || host?.isEmpty == true { return false }
+    return hostHeaderOK(host, port: port) && originOK(origin)
+}
+
+func httpHeader(_ request: String, _ name: String) -> String? {
+    let want = name.lowercased()
+    for line in request.components(separatedBy: "\r\n").dropFirst() {
+        if line.isEmpty { break }
+        guard let colon = line.firstIndex(of: ":") else { continue }
+        if line[..<colon].trimmingCharacters(in: .whitespaces).lowercased() == want {
+            return String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+        }
+    }
+    return nil
+}
+
+func localBindOK(_ conn: NWConnection) -> Bool {
+    guard let bindHost else { return true }
+    guard let endpoint = conn.currentPath?.localEndpoint,
+          case let .hostPort(host, _) = endpoint else { return true }
+    let local = plainHost("\(host)")
+    if bindHost == "127.0.0.1" || bindHost == "::1" {
+        return local == "127.0.0.1" || local == "::1" || local == "localhost"
+    }
+    return local == bindHost
+}
+
+func webParams(_ params: NWParameters) -> NWParameters {
+    if bindHost == "127.0.0.1" || bindHost == "::1" { params.requiredInterfaceType = .loopback }
+    return params
+}
+
 func serveHTTP(_ conn: NWConnection, page: Data) {
     var buffer = Data()
+    func reply(_ status: String, _ body: Data) {
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\n"
+            + "Content-Length: \(body.count)\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\n"
+            + "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+        conn.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in conn.cancel() })
+    }
     func read() {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, done, error in
             if let data { buffer.append(data) }
@@ -475,13 +603,14 @@ func serveHTTP(_ conn: NWConnection, page: Data) {
                 if done || error != nil || buffer.count > 16384 { conn.cancel() } else { read() }
                 return
             }
-            let line = String(decoding: buffer.prefix(200), as: UTF8.self).components(separatedBy: "\r\n")[0]
+            let request = String(decoding: buffer, as: UTF8.self)
+            let line = request.components(separatedBy: "\r\n")[0]
+            guard localBindOK(conn),
+                  requestAllowed(origin: httpHeader(request, "Origin"),
+                                 host: httpHeader(request, "Host"), port: httpPort)
+            else { reply("403 Forbidden", Data("Nicht erlaubt".utf8)); return }
             let ok = line.hasPrefix("GET / ") || line.hasPrefix("GET /?")
-            let body = ok ? page : Data("Nicht gefunden".utf8)
-            let head = "HTTP/1.1 \(ok ? "200 OK" : "404 Not Found")\r\nContent-Type: text/html; charset=utf-8\r\n"
-                + "Content-Length: \(body.count)\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\n"
-                + "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
-            conn.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in conn.cancel() })
+            reply(ok ? "200 OK" : "404 Not Found", ok ? page : Data("Nicht gefunden".utf8))
         }
     }
     conn.start(queue: .main)
@@ -507,6 +636,12 @@ func listen(_ params: NWParameters, _ port: UInt16, _ handler: @escaping (NWConn
 let wsOptions = NWProtocolWebSocket.Options()
 wsOptions.autoReplyPing = true
 wsOptions.maximumMessageSize = 4096
+wsOptions.setClientRequestHandler(.main) { _, headers in
+    let origin = headers.first { $0.name.lowercased() == "origin" }?.value
+    let host = headers.first { $0.name.lowercased() == "host" }?.value
+    let ok = requestAllowed(origin: origin, host: host, port: httpPort + 1)
+    return NWProtocolWebSocket.Response(status: ok ? .accept : .reject, subprotocol: nil)
+}
 let tcp = NWProtocolTCP.Options()
 tcp.noDelay = true
 let wsParams = NWParameters(tls: nil, tcp: tcp)
@@ -517,8 +652,8 @@ if webMode {
     guard let page = try? Data(contentsOf: baseDir.appendingPathComponent("steuerseite.html")) else {
         fatalError("steuerseite.html fehlt neben dem Programm")
     }
-    listeners = [listen(.tcp, httpPort) { serveHTTP($0, page: page) },
-                 listen(wsParams, httpPort + 1) { hub.accept($0) }]
+    listeners = [listen(webParams(.tcp), httpPort) { serveHTTP($0, page: page) },
+                 listen(webParams(wsParams), httpPort + 1) { hub.accept($0) }]
 }
 
 // Lokaler Socket für Sunshine: nur für diesen Benutzer erreichbar, nicht über das Netzwerk
@@ -654,11 +789,17 @@ let stops = [SIGINT, SIGTERM].map { sig -> DispatchSourceSignal in
 }
 
 print("TeamZeiger läuft\(dryRun ? " (ohne Klicks)" : "").")
-if webMode { print("Auf den Geräten im Browser öffnen:") }
-for a in webMode ? Host.current().addresses : [] where a.contains(".") && !a.hasPrefix("127.") && !a.hasPrefix("169.254.") {
-    print("  http://\(a):\(httpPort)")
+if webMode {
+    print("Auf den Geräten im Browser öffnen:")
+    if let bindHost {
+        print("  http://\(bindHost.contains(":") ? "[\(bindHost)]" : bindHost):\(httpPort)")
+    } else {
+        for a in Host.current().addresses where a.contains(".") && !a.hasPrefix("127.") && !a.hasPrefix("169.254.") {
+            print("  http://\(a):\(httpPort)")
+        }
+    }
+    print("Zugangscode: \(accessCode)")
 }
-if webMode { print("Zugangscode: \(accessCode)") }
 if !dryRun && !CGPreflightPostEventAccess() {
     print("Für Klicks fehlt noch die Freigabe unter Datenschutz & Sicherheit → Bedienungshilfen.")
     _ = CGRequestPostEventAccess()

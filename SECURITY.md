@@ -1,21 +1,11 @@
-# Security Policy
+# Sicherheitsrichtlinie
 
-## Supported Versions
+## Unterstützte Versionen
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Sicherheitsupdates gibt es nur für den aktuellen Stand im Branch `main`.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+## Sicherheitslücken melden
 
-## Reporting a Vulnerability
+Bitte meldet Sicherheitslücken nicht als öffentliches Issue.
 
-Use this section to tell people how to report a vulnerability.
-
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+Nutzt stattdessen „Report a vulnerability“ im Tab „Security“ dieses Repositories.

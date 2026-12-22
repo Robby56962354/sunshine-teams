@@ -40,13 +40,15 @@ Die App ist nicht von Apple beglaubigt. Nach jedem neuen Bau müssen die Freigab
 ## Sicherheit
 Wer verbunden ist, steuert den ganzen Mac mit den Rechten des angemeldeten Benutzers. Koppelt nur Geräte von Personen, denen ihr vertraut, und öffnet Sunshine nicht ungeschützt ins Internet.
 
+Der Web-Modus (`TeamZeiger --web`) läuft unverschlüsselt über `http://` und `ws://`. Nutzt ihn nur im eigenen, vertrauenswürdigen lokalen Netzwerk. Mit `--host <adresse>` lauscht er nur auf einer lokalen IP-Adresse, zum Beispiel `127.0.0.1`, statt auf allen Netzwerkschnittstellen.
+
 ## Entfernen
 `./entfernen.sh` löscht die Programme. Einstellungen und Kopplungen bleiben erhalten.
 
 ## Aufbau
 - `patches/sunshine-teams.patch`: Änderungen an Sunshine 2026.1202.2141
 - `TeamZeiger.swift`: zeichnet die Zeiger und führt die Klicks aus
-- `steuerseite.html`: optionale Steuerung im Browser (`TeamZeiger --web`), normalerweise aus
+- `steuerseite.html`: optionale Steuerung im Browser (`TeamZeiger --web`), normalerweise aus. `--port N` setzt den Port (Standard 47800), `--host <adresse>` bindet nur an diese lokale IP.
 
 ## Lizenz
 GPL-3.0, wie [Sunshine](https://github.com/LizardByte/Sunshine) selbst.
