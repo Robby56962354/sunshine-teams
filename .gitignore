@@ -3,3 +3,7 @@ dist/
 .DS_Store
 .zugangscode
 *.log
+.env
+*.sock
+.vscode/
+.idea/
